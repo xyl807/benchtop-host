@@ -1,0 +1,1 @@
+bench_package(InstrumentClient ClientConfig.cpp ClientWorkerConnection.cpp ClientWorker.cpp ClientWorkerDataPlane.cpp ClientWorkerDispatch.cpp InstrumentClient.cpp RollingLogSink.cpp TrafficLogger.cpp)
