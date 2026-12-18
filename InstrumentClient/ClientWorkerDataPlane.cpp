@@ -1,11 +1,9 @@
 #include "ClientWorker.h"
 
-#include "InstrumentProtocol/FrameCodec.h"
-
 #include <QDebug>
 #include <QHostAddress>
 #include <QJsonArray>
-#include <QTcpSocket>
+#include <InstrumentTransport/Transport.h>
 #include <QTimer>
 
 namespace benchtop {
@@ -25,11 +23,16 @@ void ClientWorker::tryConnectDataPlane() {
     if (!m_dataPlaneEnabled || m_sessionId.isEmpty() || m_dataSocket == nullptr) {
         return;
     }
-    if (m_dataSocket->state() != QAbstractSocket::UnconnectedState) {
+    if (m_dataSocket == m_socket) {
+        m_dataAttached = true;
+        startDataPullTimer();
+        return;
+    }
+    if (!m_dataSocket->idle()) {
         return;
     }
     qInfo() << "[ClientWorker] connecting data plane to" << m_config.host << "port" << m_dataPort;
-    m_dataSocket->connectToHost(m_config.host, m_dataPort);
+    m_dataSocket->open(m_config.host, m_dataPort);
 }
 
 void ClientWorker::disconnectDataPlane() {
@@ -38,15 +41,14 @@ void ClientWorker::disconnectDataPlane() {
     m_dataRequestInFlight = false;
     m_pendingDataRequestId.clear();
     m_pendingDataMethod.clear();
-    m_dataReadBuffer.clear();
-    if (m_dataSocket != nullptr && m_dataSocket->state() != QAbstractSocket::UnconnectedState) {
-        m_dataSocket->disconnectFromHost();
+    if (m_dataDeadline)
+        m_dataDeadline->stop();
+    if (m_dataSocket != nullptr && m_dataSocket != m_socket && !m_dataSocket->idle()) {
+        m_dataSocket->close();
     }
 }
 
 void ClientWorker::onDataConnected() {
-    qInfo() << "[ClientWorker] data plane connected, peer=" << m_dataSocket->peerAddress().toString()
-            << "port=" << m_dataSocket->peerPort();
     sendDataRequest(QStringLiteral("stream.attach"),
                     QJsonObject{{QStringLiteral("sessionId"), m_sessionId}});
 }
@@ -55,30 +57,17 @@ void ClientWorker::onDataDisconnected() {
     qWarning() << "[ClientWorker] data plane disconnected";
     m_dataDeadline->stop();
     m_dataRequestInFlight = false;
-    m_dataReadBuffer.clear();
     m_pendingDataRequestId.clear();
     m_pendingDataMethod.clear();
     m_dataAttached = false;
     stopDataPullTimer();
-    if (m_socket != nullptr && m_socket->state() == QAbstractSocket::ConnectedState &&
-        !m_sessionId.isEmpty() && m_dataPlaneEnabled) {
+    if (m_socket != nullptr && m_socket->connected() && !m_sessionId.isEmpty() && m_dataPlaneEnabled) {
         QTimer::singleShot(m_config.reconnectInitialMs, this, &ClientWorker::tryConnectDataPlane);
     }
 }
 
-void ClientWorker::onDataReadyRead() {
-    m_dataReadBuffer.append(m_dataSocket->readAll());
-    const QVector<QJsonObject> frames = FrameCodec::extractAllFrames(&m_dataReadBuffer);
-    for (const QJsonObject &frame : frames) {
-        if (!frame.contains(QStringLiteral("event"))) {
-            handleDataResponse(frame);
-        }
-    }
-}
-
 void ClientWorker::sendDataRequest(const QString &method, const QJsonObject &params) {
-    if (m_dataSocket == nullptr || m_dataSocket->state() != QAbstractSocket::ConnectedState ||
-        m_dataRequestInFlight) {
+    if (m_dataSocket == nullptr || !m_dataSocket->connected() || m_dataRequestInFlight) {
         return;
     }
     const QString requestId = nextDataRequestId();
@@ -88,9 +77,12 @@ void ClientWorker::sendDataRequest(const QString &method, const QJsonObject &par
     m_pullTaskId = params.value("taskId").toString();
     m_dataDeadline->start(m_config.requestTimeoutMs);
     m_finalPull = !m_finishingTask.isEmpty() && params.value("taskId").toString() == m_finishingTask;
-    const QByteArray frame = FrameCodec::encode(buildRequest(requestId, method, params));
-    m_dataSocket->write(frame);
-    m_dataSocket->flush();
+    if (!sendFrame(buildRequest(requestId, method, params), true)) {
+        m_dataDeadline->stop();
+        m_dataRequestInFlight = false;
+        recordTrace(method, 0, false, "SEND_FAILED");
+        deliverTerminal(true);
+    }
 }
 
 void ClientWorker::handleDataResponse(const QJsonObject &payload) {
@@ -114,7 +106,7 @@ void ClientWorker::handleDataResponse(const QJsonObject &payload) {
             qInfo() << "[ClientWorker] data plane attached";
             startDataPullTimer();
         } else {
-            m_dataSocket->abort();
+            m_dataSocket->close();
             qWarning() << "[ClientWorker] stream.attach failed"
                        << payload.value(QStringLiteral("error"))
                               .toObject()
@@ -137,6 +129,10 @@ void ClientWorker::handleDataResponse(const QJsonObject &payload) {
     } else if (!ok) {
         const auto error = payload.value("error").toObject();
         recordTrace(method, 0, false, error.value("code").toString());
+        if (m_dataSocket == m_socket && error.value("code") == "SESSION_INVALID") {
+            m_socket->close();
+            return;
+        }
         if (error.contains("nextOffset")) {
             const int n = error.value("nextOffset").toInt();
             if (m_pullTaskId.isEmpty())

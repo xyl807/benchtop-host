@@ -11,9 +11,8 @@
 #include <QTimer>
 #include <functional>
 
-class QTcpSocket;
-
 namespace benchtop {
+class Transport;
 
 struct ApiCallResult {
     bool ok = false;
@@ -52,7 +51,6 @@ class BENCHTOP_CLIENT_API ClientWorker : public QObject {
     void reconnectExhausted(int attempts);
 
   private slots:
-    void onReadyRead();
     void onSocketConnected();
     void onSocketDisconnected();
     void onSocketError();
@@ -62,7 +60,6 @@ class BENCHTOP_CLIENT_API ClientWorker : public QObject {
     void pumpWriteQueue();
     void onDataConnected();
     void onDataDisconnected();
-    void onDataReadyRead();
     void onDataPullTimeout();
 
   private:
@@ -86,7 +83,7 @@ class BENCHTOP_CLIENT_API ClientWorker : public QObject {
 
     void setPhase(ConnectionPhase phase);
     void applyRemoteControlRevoked(const QString &reason);
-    void sendFrame(const QJsonObject &payload);
+    bool sendFrame(QJsonObject payload, bool data = false);
     void handleResponse(const QJsonObject &payload);
     void handleEvent(const QJsonObject &payload);
     void completePending(const QString &requestId, const ApiCallResult &result);
@@ -123,10 +120,8 @@ class BENCHTOP_CLIENT_API ClientWorker : public QObject {
     QTimer *m_dataDeadline = nullptr;
 
     ClientConfig m_config;
-    QTcpSocket *m_socket = nullptr;
-    QTcpSocket *m_dataSocket = nullptr;
-    QByteArray m_readBuffer;
-    QByteArray m_dataReadBuffer;
+    Transport *m_socket = nullptr;
+    Transport *m_dataSocket = nullptr;
     ConnectionPhase m_phase = ConnectionPhase::Disconnected;
     bool m_autoReconnect = true;
     bool m_writeInFlight = false;

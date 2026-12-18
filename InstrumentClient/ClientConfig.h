@@ -4,6 +4,7 @@
 #include "InstrumentProtocol/Protocol.h"
 #include <InstrumentProtocol/StreamEvents.h>
 
+#include <InstrumentProtocol/SerialConfig.h>
 #include <QString>
 
 namespace benchtop {
@@ -26,6 +27,9 @@ struct BENCHTOP_CLIENT_API ClientConfig {
     bool autoReconnect = true;
     int requestTimeoutMs = 15000;
     int connectTimeoutMs = kDefaultConnectTimeoutMs;
+
+    TransportType transport = TransportType::Tcp;
+    SerialConfig serial;
 
     static int clampConnectTimeoutMs(int timeoutMs);
     static ClientConfig fromJsonFile(const QString &path);

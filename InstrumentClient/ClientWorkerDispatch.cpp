@@ -1,12 +1,11 @@
 #include "ClientWorker.h"
 
-#include "InstrumentProtocol/FrameCodec.h"
 #include "TrafficLogger.h"
 
 #include <QDateTime>
 #include <QDebug>
 #include <QJsonArray>
-#include <QTcpSocket>
+#include <InstrumentTransport/Transport.h>
 #include <QTimer>
 
 namespace benchtop {
@@ -15,7 +14,7 @@ void ClientWorker::pumpWriteQueue() {
     if (m_writeInFlight || m_writeQueue.isEmpty()) {
         return;
     }
-    if (m_socket->state() != QAbstractSocket::ConnectedState) {
+    if (!m_socket->connected()) {
         return;
     }
 
@@ -45,7 +44,7 @@ void ClientWorker::pumpWriteQueue() {
                                        QStringLiteral("request timeout"), true, QStringLiteral("retry"));
         if (m_phase == ConnectionPhase::Authenticating) {
             completePending(requestId, result);
-            m_socket->abort();
+            m_socket->close();
             return;
         }
         if (entry->method == QStringLiteral("session.heartbeat")) {
@@ -61,7 +60,7 @@ void ClientWorker::pumpWriteQueue() {
                 qWarning() << "[ClientWorker] disconnecting: heartbeat_miss_limit"
                            << "misses=" << m_heartbeatMisses;
                 completePending(requestId, result);
-                m_socket->disconnectFromHost();
+                m_socket->close();
                 return;
             }
         } else {
@@ -74,7 +73,15 @@ void ClientWorker::pumpWriteQueue() {
     pending->timer->start();
 
     TrafficLogger::instance().logRequest(item.requestId, item.method, item.params);
-    sendFrame(buildRequest(item.requestId, item.method, item.params));
+    if (!sendFrame(buildRequest(item.requestId, item.method, item.params))) {
+        ApiCallResult failure;
+        failure.requestId = item.requestId;
+        failure.error = makeErrorObject("SEND_FAILED", "frame too large or transport unavailable", false,
+                                        "check_frame");
+        completePending(item.requestId, failure);
+        if (m_phase == ConnectionPhase::Authenticating)
+            m_socket->close();
+    }
 }
 
 void ClientWorker::handleResponse(const QJsonObject &payload) {
@@ -101,10 +108,14 @@ void ClientWorker::handleResponse(const QJsonObject &payload) {
     recordTrace(method, latencyMs, ok,
                 ok ? QString() : result.error.value(QStringLiteral("code")).toString());
 
+    if (!ok && m_socket == m_dataSocket && result.error.value("code") == "SESSION_INVALID") {
+        m_socket->close();
+        return;
+    }
     if (canonicalMethod == "session.login" && !ok) {
         m_autoReconnect = false;
         completePending(requestId, result);
-        m_socket->disconnectFromHost();
+        m_socket->close();
         return;
     }
     if (canonicalMethod == QStringLiteral("session.login") && ok) {
@@ -206,7 +217,7 @@ void ClientWorker::handleResponse(const QJsonObject &payload) {
             qWarning() << "[ClientWorker] disconnecting: heartbeat_miss_limit"
                        << "misses=" << m_heartbeatMisses;
             completePending(requestId, result);
-            m_socket->disconnectFromHost();
+            m_socket->close();
             return;
         }
     } else if (ok && m_dataPlaneEnabled && result.result.value("state").toString() == "running") {
@@ -229,7 +240,9 @@ void ClientWorker::completePending(const QString &requestId, const ApiCallResult
     emit responseReady(result);
 
     m_writeInFlight = false;
-    pumpWriteQueue();
+    // A synchronous encoding failure must not recurse through the whole queue.
+    if (!m_writeQueue.isEmpty())
+        QTimer::singleShot(0, this, &ClientWorker::pumpWriteQueue);
 }
 
 void ClientWorker::handleEvent(const QJsonObject &payload) {
@@ -260,10 +273,9 @@ void ClientWorker::handleEvent(const QJsonObject &payload) {
                                      (data.contains(QStringLiteral("granted")) &&
                                       !data.value(QStringLiteral("granted")).toBool(true));
         const QString reason = data.value(QStringLiteral("reason")).toString();
-        const bool preempted = reason == QStringLiteral("local_preempt") ||
-                               reason == QStringLiteral("emergency_stop") ||
-                               reason == QStringLiteral("heartbeat_timeout") ||
-                               reason == QStringLiteral("lease_expired");
+        const bool preempted =
+            reason == QStringLiteral("local_preempt") || reason == QStringLiteral("emergency_stop") ||
+            reason == QStringLiteral("heartbeat_timeout") || reason == QStringLiteral("lease_expired");
         const bool standaloneMode =
             data.value(QStringLiteral("workMode")).toString() == QStringLiteral("standalone");
         if (explicitRevoked || preempted || standaloneMode) {

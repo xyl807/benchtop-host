@@ -1,5 +1,7 @@
 #include "InstrumentServer.h"
-#include <InstrumentProtocol/FrameCodec.h>
+#include <InstrumentTransport/Transport.h>
+#include <QDebug>
+#include <QElapsedTimer>
 #include <QTcpSocket>
 #include <QUuid>
 #include <utility>
@@ -11,55 +13,109 @@ Reply Reply::failure(const QString &code, const QString &message) {
 InstrumentServer::InstrumentServer(QObject *parent) : QObject(parent) {
     connect(&control, &QTcpServer::newConnection, this, [this] { acceptPeers(control, false); });
     connect(&data, &QTcpServer::newConnection, this, [this] { acceptPeers(data, true); });
+    reopen.setSingleShot(true);
+    connect(&reopen, &QTimer::timeout, this, &InstrumentServer::openSerial);
     connect(&watchdog, &QTimer::timeout, this, [this] {
         expireOwner();
         for (auto socket : peers.keys()) {
-            if (peers.contains(socket) && peers.value(socket).expiry.hasExpired())
-                socket->abort();
+            if (!peers.contains(socket) || !peers.value(socket).expiry.hasExpired())
+                continue;
+            if (socket == serial)
+                resetSerialSession();
+            else
+                socket->close();
         }
     });
 }
 InstrumentServer::~InstrumentServer() { close(); }
 bool InstrumentServer::listen(const ServerConfig &c) {
-    if (control.isListening() || c.token.trimmed().isEmpty() || c.heartbeatTimeoutMs <= 0 ||
-        c.streams.task.isEmpty() || c.streams.sample.isEmpty() || c.streams.sample == c.streams.task)
+    if (control.isListening() || serial || (!c.tcpEnabled && !c.serialEnabled) ||
+        c.token.trimmed().isEmpty() || c.heartbeatTimeoutMs <= 0 || c.streams.task.isEmpty() ||
+        c.streams.sample.isEmpty() || c.streams.sample == c.streams.task)
         return false;
-    if (!control.listen(c.address, c.port))
-        return false;
-    if (!data.listen(c.address, c.dataPort)) {
+    if (c.tcpEnabled && (!control.listen(c.address, c.port) || !data.listen(c.address, c.dataPort))) {
         control.close();
         return false;
     }
     config = c;
+    if (c.serialEnabled) {
+        serial = Transport::serial(this, c.serial);
+        if (!serial) {
+            close();
+            return false;
+        }
+        serial->failed = [](const QString &why) { qWarning() << "[InstrumentServer]" << why; };
+        serial->received = [this](const QJsonObject &msg, bool plane) { receive(serial, msg, plane); };
+        serial->closed = [this] {
+            resetSerialSession();
+            peers.remove(serial);
+            if (config.serial.reopenIntervalMs > 0)
+                reopen.start(config.serial.reopenIntervalMs);
+        };
+        openSerial();
+        if (!serial->connected()) {
+            close();
+            return false;
+        }
+    }
     watchdog.start(250);
     return true;
 }
+void InstrumentServer::openSerial() {
+    if (!serial)
+        return;
+    serial->open();
+    if (!serial->connected()) {
+        if (config.serial.reopenIntervalMs > 0)
+            reopen.start(config.serial.reopenIntervalMs);
+        return;
+    }
+    resetSerialSession();
+}
+void InstrumentServer::resetSerialSession() {
+    expireOwner();
+    const QString previous = peers.value(serial).session;
+    Peer peer;
+    peer.serial = true;
+    peer.address = serial->address();
+    peer.expiry = QDeadlineTimer(QDeadlineTimer::Forever);
+    peers.insert(serial, peer);
+    serial->resetSession();
+    if (!previous.isEmpty() && previous == owner)
+        transition({}, false, "disconnect");
+}
 void InstrumentServer::close() {
+    reopen.stop();
+    if (serial && !peers.contains(serial))
+        serial->deleteLater();
+    serial = nullptr;
     watchdog.stop();
     control.close();
     data.close();
     for (auto socket : peers.keys()) {
-        socket->disconnect(this);
-        socket->abort();
+        socket->closed = {};
+        socket->received = {};
+        socket->close();
         socket->deleteLater();
     }
     peers.clear();
-    if (!owner.isEmpty()) transition({}, localControl, "shutdown");
+    if (!owner.isEmpty())
+        transition({}, localControl, "shutdown");
     store.reset();
 }
 bool InstrumentServer::registerMethod(const QString &name, Access access, Handler handler) {
     static const QStringList reserved = {
         "session.login",          "session.heartbeat",   "session.logout",    "system.getInfo",
         "system.getCapabilities", "event.subscribe",     "event.unsubscribe", "control.acquire",
-        "control.release",        "control.lease.renew", "stream.attach",     "stream.pull", "control.getState"};
-    if (name.isEmpty() || name == kCommandMethod || reserved.contains(name) || methods.contains(name) || !handler)
+        "control.release",        "control.lease.renew", "stream.attach",     "stream.pull",
+        "control.getState"};
+    if (name.isEmpty() || name == kCommandMethod || reserved.contains(name) || methods.contains(name) ||
+        !handler)
         return false;
     methods.insert(name, {access, std::move(handler), {}});
     return true;
 }
-static bool validCommand(const QString &name) {
-    return !name.isEmpty() && name == name.trimmed();
-}
+static bool validCommand(const QString &name) { return !name.isEmpty() && name == name.trimmed(); }
 
 bool InstrumentServer::registerCommand(const QString &name, Handler handler) {
     if (!validCommand(name) || !handler)
@@ -87,18 +143,20 @@ Reply InstrumentServer::Method::invoke(const QJsonObject &params) const {
 }
 
 void InstrumentServer::acceptPeers(QTcpServer &listener, bool dataPlane) {
-    while (auto socket = listener.nextPendingConnection()) {
+    while (auto accepted = listener.nextPendingConnection()) {
+        auto socket = Transport::tcp(this, accepted, dataPlane);
         Peer peer;
         peer.data = dataPlane;
-        peer.address = socket->peerAddress().toString();
+        peer.address = socket->address();
         peer.expiry = QDeadlineTimer(config.heartbeatTimeoutMs);
         peers.insert(socket, peer);
-        socket->setReadBufferSize(kMaxFrameBytes + 4);
-        connect(socket, &QTcpSocket::readyRead, this, [this, socket] { read(socket); });
-        connect(socket, &QTcpSocket::disconnected, this, [this, socket] { removePeer(socket); });
+        socket->received = [this, socket](const QJsonObject &msg, bool plane) {
+            receive(socket, msg, plane);
+        };
+        socket->closed = [this, socket] { removePeer(socket); };
     }
 }
-void InstrumentServer::removePeer(QTcpSocket *socket) {
+void InstrumentServer::removePeer(Transport *socket) {
     const Peer peer = peers.take(socket);
     socket->deleteLater();
     if (peer.data || peer.session.isEmpty())
@@ -106,65 +164,92 @@ void InstrumentServer::removePeer(QTcpSocket *socket) {
     if (peer.session == owner) {
         // A late FIN must not downgrade an already expired lease to a clean disconnect.
         const QString reason = peer.expiry.hasExpired() ? "heartbeat_timeout"
-                               : lease.hasExpired() ? "lease_expired" : "disconnect";
+                               : lease.hasExpired()     ? "lease_expired"
+                                                        : "disconnect";
         transition({}, false, reason);
     }
     for (auto other : peers.keys()) {
         if (peers.value(other).session == peer.session)
-            other->abort();
+            other->close();
     }
 }
-void InstrumentServer::send(QTcpSocket *socket, const QJsonObject &object) {
-    auto frame = FrameCodec::encode(object);
-    if (frame.isEmpty() || socket->bytesToWrite() > 2 * kMaxFrameBytes) {
-        // Never invalidate the dispatcher's Peer reference from a nested publish().
-        QTimer::singleShot(0, socket, [socket] { socket->abort(); });
-        return;
+bool InstrumentServer::send(Transport *socket, QJsonObject &object, bool plane) {
+    if (socket->send(object, plane))
+        return true;
+    if (socket == serial && object.contains("id")) {
+        const auto err =
+            makeErrorObject("PAYLOAD_TOO_LARGE", "response exceeds serial limit", false, "reduce_limit");
+        object = {{"id", object["id"]}, {"version", kApiVersion}, {"ok", false}, {"error", err}};
+        if (socket->send(object, plane))
+            return true;
     }
-    socket->write(frame);
+    // A nested publish must not invalidate the current Peer reference.
+    QTimer::singleShot(0, socket, [socket] { socket->close(); });
+    return false;
 }
-void InstrumentServer::read(QTcpSocket *socket) {
+void InstrumentServer::receive(Transport *socket, const QJsonObject &msg, bool plane) {
     if (!peers.contains(socket))
         return;
-    peers[socket].buffer += socket->readAll();
-    while (peers.contains(socket)) {
-        Peer &peer = peers[socket];
-        const auto frame = FrameCodec::decode(peer.buffer);
-        if (frame.kind == DecodedFrame::Kind::Incomplete)
-            return;
-        if (frame.kind != DecodedFrame::Kind::Response) {
-            socket->abort();
-            return;
+    const auto id = msg.value("id").toString();
+    const auto method = msg.value("method").toString();
+    const auto params = msg.value("params").toObject();
+    const bool uart = socket == serial;
+    if (msg.contains("event")) {
+        if (!uart)
+            socket->close();
+        return;
+    }
+    QElapsedTimer timer;
+    timer.start();
+    Q_EMIT requestReceived(id, method, params);
+    if (!peers.contains(socket))
+        return;
+    const bool login = !plane && method == "session.login";
+    Reply reply;
+    if (id.isEmpty() || method.isEmpty() || msg.value("version").toString() != kApiVersion ||
+        !msg.value("params").isObject())
+        reply = Reply::failure("BAD_REQUEST", "version, id, method and params required");
+    else if (uart && !login &&
+             (peers[socket].session.isEmpty() ||
+              msg.value("sessionId").toString() != peers[socket].session))
+        reply = Reply::failure("SESSION_INVALID", "login required");
+    else {
+        // UART has no FIN. Only an authenticated replacement login may
+        // invalidate the old session, and it always starts read-only.
+        if (uart && login) {
+            if (params.value("token").toString() != config.token)
+                reply = Reply::failure("UNAUTHORIZED", "invalid token");
+            else
+                resetSerialSession();
         }
-        peer.buffer = frame.leftover;
-        const auto &msg = frame.payload;
-        const auto id = msg.value("id").toString();
-        const auto method = msg.value("method").toString();
-        const bool logout = !peer.data && method == "session.logout";
-        Reply reply;
-        if (id.isEmpty() || method.isEmpty() || msg.value("version").toString() != kApiVersion ||
-            !msg.value("params").isObject())
-            reply = Reply::failure("BAD_REQUEST", "version, id, method and params required");
-        else
-            reply = dispatch(peer, method, msg.value("params").toObject());
-        if (!peers.contains(socket))
-            return;
-        const bool ok = reply.error.isEmpty();
-        send(socket, {{"version", kApiVersion},
-                      {"id", id},
-                      {"ok", ok},
-                      {ok ? "result" : "error", ok ? reply.result : reply.error}});
-        if (logout && ok) {
-            socket->disconnectFromHost();
-            return;
+        if (reply.error.isEmpty()) {
+            if (uart && plane)
+                reply = stream(peers[socket], method, params);
+            else
+                reply = dispatch(peers[socket], method, params);
         }
     }
+    if (!peers.contains(socket))
+        return;
+    const bool ok = reply.error.isEmpty();
+    const bool logout = ok && !plane && method == "session.logout";
+    if (logout && uart)
+        resetSerialSession();
+    QJsonObject response{{"version", kApiVersion},
+                         {"id", id},
+                         {"ok", ok},
+                         {ok ? "result" : "error", ok ? reply.result : reply.error}};
+    const bool sent = send(socket, response, plane);
+    if (logout && !uart)
+        socket->finish();
+    if (sent)
+        Q_EMIT responseSent(method, response, timer.elapsed());
 }
 Reply InstrumentServer::stream(Peer &peer, const QString &method, const QJsonObject &params) {
     if (method == "stream.attach" && peer.session.isEmpty()) {
         const auto id = params.value("sessionId").toString();
         for (const auto &candidate : std::as_const(peers)) {
-            if (!id.isEmpty() && !candidate.data && candidate.session == id &&
+            if (!candidate.serial && !id.isEmpty() && !candidate.data && candidate.session == id &&
                 !candidate.expiry.hasExpired()) {
                 peer.session = id;
                 peer.expiry = QDeadlineTimer(QDeadlineTimer::Forever);
@@ -191,7 +276,7 @@ Reply InstrumentServer::stream(Peer &peer, const QString &method, const QJsonObj
         request.events.append(ev.toString());
     request.offset = params.value("offset").toInt();
     request.limit = params.value("limit").toInt(200);
-    const auto page = store.Pull(request);
+    const auto page = store.Pull(request, peer.serial ? config.serial.maxFrameBytes - 256 : 0);
     return {page.result, page.error};
 }
 Reply InstrumentServer::dispatch(Peer &peer, const QString &method, const QJsonObject &params) {
@@ -223,7 +308,12 @@ Reply InstrumentServer::dispatch(Peer &peer, const QString &method, const QJsonO
     if (method == "system.getInfo") {
         auto info = config.deviceInfo;
         info.insert("apiVersion", kApiVersion);
-        info.insert("transport", QJsonObject{{"dataPlane", QJsonObject{{"port", dataPort()}}}});
+        if (peer.serial)
+            info.insert("transport", QJsonObject{{"type", "serial"},
+                                                 {"maxFrameBytes", config.serial.maxFrameBytes},
+                                                 {"dataPlane", QJsonObject{{"multiplexed", true}}}});
+        else
+            info.insert("transport", QJsonObject{{"dataPlane", QJsonObject{{"port", dataPort()}}}});
         return {info, {}};
     }
     if (method == "system.getCapabilities") {
@@ -237,7 +327,8 @@ Reply InstrumentServer::dispatch(Peer &peer, const QString &method, const QJsonO
             caps.append(kCommandMethod);
         caps.removeDuplicates();
         return {{{"capabilities", QJsonArray::fromStringList(caps)},
-                 {"commands", QJsonArray::fromStringList(commands)}}, {}};
+                 {"commands", QJsonArray::fromStringList(commands)}},
+                {}};
     }
     if (method == "event.subscribe" || method == "event.unsubscribe") {
         for (auto ev : params.value("events").toArray()) {
@@ -293,18 +384,24 @@ QJsonObject InstrumentServer::controlState() const {
         }
     }
     const bool active = !address.isEmpty();
-    return {{"remoteControlActive", active}, {"localWriteLocked", active},
+    return {{"remoteControlActive", active},
+            {"localWriteLocked", active},
             {"canAcquire", available && !active && !localControl},
-            {"controllerAddress", address}, {"localControlHeld", localControl},
+            {"controllerAddress", address},
+            {"localControlHeld", localControl},
             {"workMode", active ? "online" : "standalone"}};
 }
 
 void InstrumentServer::expireOwner() {
-    if (owner.isEmpty()) return;
+    if (owner.isEmpty())
+        return;
     for (const auto &peer : std::as_const(peers)) {
-        if (peer.data || peer.session != owner) continue;
-        if (peer.expiry.hasExpired()) transition({}, false, "heartbeat_timeout");
-        else if (lease.hasExpired()) transition({}, false, "lease_expired");
+        if (peer.data || peer.session != owner)
+            continue;
+        if (peer.expiry.hasExpired())
+            transition({}, false, "heartbeat_timeout");
+        else if (lease.hasExpired())
+            transition({}, false, "lease_expired");
         return;
     }
     transition({}, false, "disconnect");
@@ -316,7 +413,8 @@ void InstrumentServer::transition(const QString &session, bool held, const QStri
     auto state = controlState();
     state.insert("reason", reason);
     // A broadcast must never tell observers that they own the lease.
-    if (owner.isEmpty()) state.insert("controlGranted", false);
+    if (owner.isEmpty())
+        state.insert("controlGranted", false);
     publish("control.changed", state);
     Q_EMIT controlChanged(state);
     if (reason == "heartbeat_timeout" || reason == "lease_expired")
@@ -324,23 +422,29 @@ void InstrumentServer::transition(const QString &session, bool held, const QStri
 }
 
 void InstrumentServer::setControlAvailable(bool value) {
-    if (available == value) return;
+    if (available == value)
+        return;
     available = value;
     if (owner.isEmpty() && !localControl)
         transition({}, false, available ? "available" : "unavailable");
 }
 
 void InstrumentServer::setLocalControl(bool held) {
-    if (held == localControl) return;
-    if (held) reclaimLocalControl();
-    else transition({}, false, "local_released");
+    if (held == localControl)
+        return;
+    if (held)
+        reclaimLocalControl();
+    else
+        transition({}, false, "local_released");
 }
 
 void InstrumentServer::reclaimLocalControl() {
-    if (localControl && owner.isEmpty()) return;
+    if (localControl && owner.isEmpty())
+        return;
     const bool stop = !owner.isEmpty();
     transition({}, true, "local_preempt");
-    if (stop) Q_EMIT stopRequested("local_preempt");
+    if (stop)
+        Q_EMIT stopRequested("local_preempt");
 }
 
 void InstrumentServer::emergencyStop() {
@@ -352,8 +456,9 @@ void InstrumentServer::publish(const QString &event, const QJsonObject &payload)
     QJsonObject msg{{"version", kApiVersion}, {"event", event}, {"seq", ++seq}, {"data", payload}};
     for (auto socket : peers.keys()) {
         auto peer = peers.value(socket);
-        if (!peer.data && !peer.session.isEmpty() && !peer.expiry.hasExpired() && peer.events.contains(event))
-            send(socket, msg);
+        if (!peer.data && !peer.session.isEmpty() && !peer.expiry.hasExpired() &&
+            peer.events.contains(event) && send(socket, msg))
+            Q_EMIT eventSent(msg);
     }
 }
 void InstrumentServer::appendSample(const QJsonObject &sample) {

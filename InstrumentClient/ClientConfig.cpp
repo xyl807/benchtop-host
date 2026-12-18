@@ -10,6 +10,25 @@ namespace benchtop {
 namespace {
 
 void applyJson(ClientConfig *config, const QJsonObject &obj) {
+    const auto type = obj.value("transport").toString("tcp").toLower();
+    if (type == "serial") {
+        config->transport = TransportType::Serial;
+        auto &s = config->serial;
+        const auto serial = obj.value("serial").toObject();
+        s.portName = serial.value("portName").toString();
+        s.baudRate = serial.value("baudRate").toInt(s.baudRate);
+        s.dataBits = serial.value("dataBits").toInt(s.dataBits);
+        s.stopBits = serial.value("stopBits").toInt(s.stopBits);
+        s.parity = serial.value("parity").toString(s.parity);
+        s.flowControl = serial.value("flowControl").toString(s.flowControl);
+        s.maxFrameBytes = serial.value("maxFrameBytes").toInt(s.maxFrameBytes);
+        s.vendorId = serial.value("vendorId").toInt(-1);
+        s.productId = serial.value("productId").toInt(-1);
+        s.serialNumber = serial.value("serialNumber").toString();
+    } else if (type != "tcp") {
+        config->enabled = false;
+        return;
+    }
     config->streams.sample = obj.value("sampleEvent").toString(config->streams.sample);
     config->streams.task = obj.value("taskEvent").toString(config->streams.task);
     if (obj.contains(QStringLiteral("enabled"))) {

@@ -3,7 +3,7 @@
 
 #include <QDebug>
 #include <QEventLoop>
-#include <QTcpSocket>
+#include <InstrumentTransport/Transport.h>
 #include <QTimer>
 
 namespace benchtop {
@@ -17,22 +17,22 @@ void ClientWorker::connectToHost() {
 
 void ClientWorker::startConnectAttempt() {
     initializeOnThread();
-    if (m_socket->state() != QAbstractSocket::UnconnectedState) {
+    if (!m_socket || !m_socket->idle()) {
         return;
     }
     setPhase(ConnectionPhase::Connecting);
     const int connectTimeoutMs = ClientConfig::clampConnectTimeoutMs(m_config.connectTimeoutMs);
-    qInfo() << "[ClientWorker] connecting to" << m_config.host << "port" << m_config.port
-            << "connectTimeoutMs=" << connectTimeoutMs;
+    qInfo() << "[ClientWorker] connecting"
+            << (m_socket == m_dataSocket ? m_config.serial.portName : m_config.host);
     if (m_connectTimer != nullptr) {
         m_connectTimer->start(connectTimeoutMs);
     }
-    m_socket->connectToHost(m_config.host, m_config.port);
+    m_socket->open(m_config.host, m_config.port);
 }
 
 void ClientWorker::finishDisconnectFromHost() {
     if (m_socket)
-        m_socket->abort();
+        m_socket->finish();
     if (m_connectTimer != nullptr) {
         m_connectTimer->stop();
     }
@@ -42,8 +42,8 @@ void ClientWorker::finishDisconnectFromHost() {
     m_activePullTaskId.clear();
     m_taskPullOffsets.clear();
     m_samplingPullOffset = 0;
-    if (m_socket != nullptr && m_socket->state() != QAbstractSocket::UnconnectedState) {
-        m_socket->disconnectFromHost();
+    if (m_socket != nullptr && !m_socket->idle()) {
+        m_socket->close();
     }
     setPhase(ConnectionPhase::Disconnected);
 }
@@ -71,12 +71,9 @@ void ClientWorker::onSocketConnected() {
     if (m_connectTimer != nullptr) {
         m_connectTimer->stop();
     }
-    m_reconnectAttempts = 0;
-    m_reconnectDelayMs = 0;
     m_heartbeatMisses = 0;
     m_lastDisconnectReason.clear();
-    qInfo() << "[ClientWorker] socket connected, peer=" << m_socket->peerAddress().toString()
-            << "port=" << m_socket->peerPort();
+    qInfo() << "[ClientWorker] connected" << m_socket->address();
     emit connectedChanged(true);
     setPhase(ConnectionPhase::Authenticating);
     startSessionBootstrap();
@@ -96,6 +93,8 @@ void ClientWorker::continueSessionBootstrap() {
 }
 
 void ClientWorker::finishSessionBootstrap() {
+    m_reconnectAttempts = 0;
+    m_reconnectDelayMs = 0;
     setPhase(m_controlGranted ? ConnectionPhase::Ready : ConnectionPhase::ReadOnly);
     if (!m_subscribedEvents.isEmpty()) {
         subscribeEvents(m_subscribedEvents);
@@ -130,7 +129,6 @@ void ClientWorker::onSocketDisconnected() {
     m_sessionId.clear();
     m_controlGranted = false;
     m_dataPort = m_config.dataPort;
-    m_readBuffer.clear();
     m_requestStartedMs.clear();
     m_activePullTaskId.clear();
     m_taskPullOffsets.clear();
@@ -175,8 +173,6 @@ void ClientWorker::onSocketError() {
     if (m_connectTimer != nullptr) {
         m_connectTimer->stop();
     }
-    qWarning() << "[ClientWorker] socket error, phase=" << connectionPhaseToString(m_phase)
-               << "error=" << m_socket->errorString() << "code=" << m_socket->error();
     if (m_phase == ConnectionPhase::Connecting) {
         if (m_autoReconnect) {
             setPhase(ConnectionPhase::Reconnecting);
@@ -195,7 +191,7 @@ void ClientWorker::onConnectTimeout() {
     m_lastDisconnectReason = QStringLiteral("connect_timeout");
     qWarning() << "[ClientWorker] connect timeout after" << connectTimeoutMs
                << "ms, host=" << m_config.host << "port=" << m_config.port;
-    m_socket->abort();
+    m_socket->close();
     if (m_phase == ConnectionPhase::Connecting) {
         if (m_autoReconnect) {
             setPhase(ConnectionPhase::Reconnecting);
@@ -233,7 +229,7 @@ void ClientWorker::scheduleReconnect() {
 }
 
 void ClientWorker::onReconnectTimeout() {
-    if (m_socket->state() == QAbstractSocket::UnconnectedState) {
+    if (m_socket->idle()) {
         startConnectAttempt();
     }
 }

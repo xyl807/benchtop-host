@@ -1,11 +1,11 @@
 #include "ClientWorker.h"
 
-#include "InstrumentProtocol/FrameCodec.h"
+#include <QDebug>
 
 #include <QDateTime>
 #include <QJsonArray>
-#include <QNetworkProxy>
-#include <QTcpSocket>
+
+#include <InstrumentTransport/Transport.h>
 
 namespace benchtop {
 
@@ -19,18 +19,26 @@ void ClientWorker::initializeOnThread() {
     }
     m_initializedOnThread = true;
 
-#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
-    const auto socketErrorSignal = &QAbstractSocket::errorOccurred;
-#else
-    const auto socketErrorSignal = QOverload<QAbstractSocket::SocketError>::of(&QAbstractSocket::error);
-#endif
-    m_socket = new QTcpSocket(this);
-    m_socket->setProxy(QNetworkProxy::NoProxy);
-    connect(m_socket, &QTcpSocket::readyRead, this, &ClientWorker::onReadyRead);
-    connect(m_socket, &QTcpSocket::connected, this, &ClientWorker::onSocketConnected);
-    connect(m_socket, &QTcpSocket::disconnected, this, &ClientWorker::onSocketDisconnected);
-    connect(m_socket, socketErrorSignal, this, &ClientWorker::onSocketError);
-
+    const bool serial = m_config.transport == TransportType::Serial;
+    m_socket = serial ? Transport::serial(this, m_config.serial) : Transport::tcp(this);
+    if (!m_socket) {
+        qWarning() << "[ClientWorker] serial transport disabled in this build";
+        return;
+    }
+    m_socket->received = [this](const QJsonObject &msg, bool data) {
+        if (data)
+            handleDataResponse(msg);
+        else if (msg.contains("event"))
+            handleEvent(msg);
+        else
+            handleResponse(msg);
+    };
+    m_socket->opened = [this] { onSocketConnected(); };
+    m_socket->closed = [this] { onSocketDisconnected(); };
+    m_socket->failed = [this](const QString &why) {
+        qWarning() << "[ClientWorker]" << why;
+        onSocketError();
+    };
     m_connectTimer = new QTimer(this);
     m_connectTimer->setSingleShot(true);
     connect(m_connectTimer, &QTimer::timeout, this, &ClientWorker::onConnectTimeout);
@@ -43,22 +51,27 @@ void ClientWorker::initializeOnThread() {
     m_reconnectTimer->setSingleShot(true);
     connect(m_reconnectTimer, &QTimer::timeout, this, &ClientWorker::onReconnectTimeout);
 
-    m_dataSocket = new QTcpSocket(this);
-    m_dataSocket->setProxy(QNetworkProxy::NoProxy);
-    connect(m_dataSocket, &QTcpSocket::connected, this, &ClientWorker::onDataConnected);
-    connect(m_dataSocket, &QTcpSocket::disconnected, this, &ClientWorker::onDataDisconnected);
-    connect(m_dataSocket, &QTcpSocket::readyRead, this, &ClientWorker::onDataReadyRead);
-
+    if (serial)
+        m_dataSocket = m_socket;
+    else {
+        m_dataSocket = Transport::tcp(this, nullptr, true);
+        m_dataSocket->opened = [this] { onDataConnected(); };
+        m_dataSocket->closed = [this] { onDataDisconnected(); };
+        m_dataSocket->received = [this](const QJsonObject &msg, bool) {
+            if (!msg.contains("event"))
+                handleDataResponse(msg);
+        };
+        m_dataSocket->failed = [this](const QString &) {
+            if (m_dataSocket->idle())
+                onDataDisconnected();
+        };
+    }
     m_drainDeadline = new QTimer(this);
     m_drainDeadline->setSingleShot(true);
     connect(m_drainDeadline, &QTimer::timeout, this, [this] { deliverTerminal(true); });
     m_dataDeadline = new QTimer(this);
     m_dataDeadline->setSingleShot(true);
-    connect(m_dataDeadline, &QTimer::timeout, m_dataSocket, &QTcpSocket::abort);
-    connect(m_dataSocket, socketErrorSignal, this, [this] {
-        if (m_dataSocket->state() == QAbstractSocket::UnconnectedState)
-            onDataDisconnected();
-    });
+    connect(m_dataDeadline, &QTimer::timeout, this, [this] { m_dataSocket->close(); });
     m_dataPullTimer = new QTimer(this);
     m_dataPullTimer->setInterval(m_config.dataPullIntervalMs > 0 ? m_config.dataPullIntervalMs
                                                                  : kDefaultDataPullIntervalMs);
@@ -84,7 +97,7 @@ void ClientWorker::setAutoReconnectEnabled(bool enabled) { m_autoReconnect = ena
 void ClientWorker::sendRequest(const QString &requestId, const QString &method,
                                const QJsonObject &params, int timeoutMs, bool isWrite) {
     initializeOnThread();
-    if (m_socket->state() != QAbstractSocket::ConnectedState) {
+    if (!m_socket || !m_socket->connected()) {
         ApiCallResult result;
         result.requestId = requestId;
         result.error = makeErrorObject("INSTRUMENT_NOT_CONNECTED", "socket closed", true, "reconnect");
@@ -97,7 +110,12 @@ void ClientWorker::sendRequest(const QString &requestId, const QString &method,
     item.params = params;
     item.timeoutMs = timeoutMs > 0 ? timeoutMs : m_config.requestTimeoutMs;
     item.isWrite = isWrite;
-    m_writeQueue.enqueue(item);
+    // Keep business requests FIFO on both transports. Serial control frames
+    // take priority over data pulls at the frame boundary.
+    if (m_socket == m_dataSocket && (method == "session.heartbeat" || method == "control.lease.renew"))
+        m_writeQueue.prepend(item);
+    else
+        m_writeQueue.enqueue(item);
     pumpWriteQueue();
 }
 
@@ -143,25 +161,13 @@ void ClientWorker::applyRemoteControlRevoked(const QString &reason) {
     }
 }
 
-void ClientWorker::onReadyRead() {
-    m_readBuffer.append(m_socket->readAll());
-    const QVector<QJsonObject> frames = FrameCodec::extractAllFrames(&m_readBuffer);
-    for (const QJsonObject &frame : frames) {
-        if (frame.contains(QStringLiteral("event"))) {
-            handleEvent(frame);
-        } else {
-            handleResponse(frame);
-        }
-    }
-}
-
-void ClientWorker::sendFrame(const QJsonObject &payload) {
-    if (m_socket->state() != QAbstractSocket::ConnectedState) {
-        return;
-    }
-    const QByteArray frame = FrameCodec::encode(payload);
-    m_socket->write(frame);
-    m_socket->flush();
+bool ClientWorker::sendFrame(QJsonObject payload, bool data) {
+    auto socket = data ? m_dataSocket : m_socket;
+    if (!socket || !socket->connected())
+        return false;
+    if (m_socket == m_dataSocket && !m_sessionId.isEmpty())
+        payload.insert("sessionId", m_sessionId);
+    return socket->send(payload, data);
 }
 
 void ClientWorker::recordTrace(const QString &method, int latencyMs, bool ok, const QString &detail) {

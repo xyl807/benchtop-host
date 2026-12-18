@@ -83,7 +83,7 @@ void DataStore::TrimTaskLocked(TaskStream *stream) {
     }
 }
 
-DataPullResult DataStore::Pull(const DataPullRequest &request) const {
+DataPullResult DataStore::Pull(const DataPullRequest &request, int byteBudget) const {
     DataPullResult pull;
     const int offset = qMax(0, request.offset);
     const int limit = qBound(1, request.limit, 5000);
@@ -121,6 +121,7 @@ DataPullResult DataStore::Pull(const DataPullRequest &request) const {
 
     const int localOffset = offset - dropped;
     QJsonArray items;
+    int remaining = byteBudget;
     const int end = localOffset + qMin(limit, qMax(0, total - offset));
     for (int i = localOffset; i < end; ++i) {
         const DataStoreRecord &record = source.at(i);
@@ -129,6 +130,12 @@ DataPullResult DataStore::Pull(const DataPullRequest &request) const {
         item.insert(QStringLiteral("seq"), record.seq);
         item.insert(QStringLiteral("time"),
                     QDateTime::fromMSecsSinceEpoch(record.timestampMs).toString(Qt::ISODateWithMs));
+        if (byteBudget) {
+            const int cost = int(QJsonDocument(item).toJson(QJsonDocument::Compact).size()) + 1;
+            if (cost > remaining && !items.isEmpty())
+                break;
+            remaining -= cost;
+        }
         items.append(item);
     }
 
@@ -146,7 +153,7 @@ DataPullResult DataStore::Pull(const DataPullRequest &request) const {
     }
 
     const int payloadBytes = QJsonDocument(result).toJson(QJsonDocument::Compact).size();
-    if (payloadBytes > kMaxFrameBytes - kPayloadSafetyMarginBytes) {
+    if ((byteBudget && remaining < 0) || payloadBytes > kMaxFrameBytes - kPayloadSafetyMarginBytes) {
         pull.ok = false;
         pull.error = makeErrorObject(QStringLiteral("PAYLOAD_TOO_LARGE"),
                                      QStringLiteral("pull page payload too large"), false,

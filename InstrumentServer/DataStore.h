@@ -42,7 +42,7 @@ class BENCHTOP_SERVER_API DataStore {
     void reset();
     void AppendSamplingEvent(const QString &eventName, const QJsonObject &data);
     void AppendTaskEvent(const QString &taskId, const QString &eventName, const QJsonObject &data);
-    DataPullResult Pull(const DataPullRequest &request) const;
+    DataPullResult Pull(const DataPullRequest &request, int byteBudget = 0) const;
     void ClearTask(const QString &taskId);
 
   private:
