@@ -98,6 +98,43 @@ int main(int argc, char **argv) {
     CHECK(stops.size() == 2);
     client.stop();
 
+    // A decision after the heartbeat TTL still belongs to the same live session.
+    {
+        InstrumentServer gated;
+        gated.requireControlApproval();
+        cfg.port = 0;
+        CHECK(gated.listen(cfg));
+        auto settings = cc;
+        settings.port = gated.port();
+        InstrumentClient requester;
+        requester.configure(settings);
+        QString prompt, outcome;
+        QObject::connect(&gated, &InstrumentServer::controlRequested,
+                         [&](const QString &id, const QString &) { prompt = id; });
+        requester.start();
+        CHECK(waitFor([&] { return requester.phase() == ConnectionPhase::ReadOnly; }));
+        auto acquire = [&] {
+            prompt.clear();
+            outcome.clear();
+            requester.callAsync("control.acquire", {}, [&](const ApiCallResult &r) {
+                outcome = r.ok ? "OK" : r.error.value("code").toString();
+            }, 4000);
+            CHECK(waitFor([&] { return !prompt.isEmpty(); }));
+        };
+        acquire();
+        const auto old = prompt;
+        gated.resolveControlRequest(old, false);
+        CHECK(waitFor([&] { return outcome == "CONTROL_REJECTED"; }));
+        acquire();
+        gated.resolveControlRequest(old, true);
+        CHECK(!waitFor([&] { return !outcome.isEmpty(); }, 1600));
+        CHECK(!gated.controlState().value("remoteControlActive").toBool());
+        gated.resolveControlRequest(prompt, true);
+        CHECK(waitFor([&] { return outcome == "OK"; }));
+        requester.stop();
+        cfg.port = server.port();
+    }
+
     // Keep the session alive without renewing its lease, then let both time out.
     cc.autoReconnect = false;
     cc.heartbeatIntervalMs = 5000;

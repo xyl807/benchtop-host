@@ -53,11 +53,16 @@ class BENCHTOP_SERVER_API InstrumentServer : public QObject {
     QJsonObject controlState() const;
     // Product readiness only gates new grants. It never revokes the current holder.
     void setControlAvailable(bool available);
+    // Configure before listen(). The opaque approval id is never a session credential.
+    void requireControlApproval() { approvalRequired = true; }
+    void resolveControlRequest(const QString &approvalId, bool allow);
     void setLocalControl(bool held);
     void reclaimLocalControl();
     void emergencyStop();
 
   Q_SIGNALS:
+    void controlRequested(const QString &approvalId, const QString &address);
+    void controlRequestClosed(const QString &approvalId);
     void controlChanged(const QJsonObject &state);
     void stopRequested(const QString &reason);
 
@@ -72,6 +77,9 @@ class BENCHTOP_SERVER_API InstrumentServer : public QObject {
         QString address;
         bool serial = false;
         QString session;
+        QString approvalId;
+        QString requestId;
+        QDeadlineTimer approvalDeadline;
         QStringList events;
         QDeadlineTimer expiry;
         bool data = false;
@@ -93,7 +101,9 @@ class BENCHTOP_SERVER_API InstrumentServer : public QObject {
     QTimer reopen;
     void removePeer(Transport *socket);
     bool send(Transport *socket, QJsonObject &object, bool dataPlane = false);
-    Reply dispatch(Peer &peer, const QString &method, const QJsonObject &params);
+    void cancelApproval(Peer &peer);
+    void finishApproval(Transport *socket, bool allow, const QString &denial);
+    Reply dispatch(Peer &peer, const QString &method, const QJsonObject &params, bool approved = false);
     Reply stream(Peer &peer, const QString &method, const QJsonObject &params);
     QTcpServer control, data;
     QTimer watchdog;
@@ -105,6 +115,7 @@ class BENCHTOP_SERVER_API InstrumentServer : public QObject {
     QDeadlineTimer lease;
     bool localControl = false;
     bool available = true;
+    bool approvalRequired = false;
     qint64 seq = 0;
 };
 } // namespace benchtop

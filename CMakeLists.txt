@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(BenchtopHost VERSION 2.0.0 LANGUAGES CXX)
+project(BenchtopHost VERSION 2.0.1 LANGUAGES CXX)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 set(BENCHTOP_QT_MAJOR "" CACHE STRING "Qt major version (5 or 6)")

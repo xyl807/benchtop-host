@@ -11,7 +11,12 @@
 namespace benchtop {
 
 void ClientWorker::pumpWriteQueue() {
-    if (m_writeInFlight || m_writeQueue.isEmpty()) {
+    // A local operator may take longer than the session TTL to decide. Permit
+    // exactly one heartbeat alongside an outstanding acquire, never business I/O.
+    const bool approvalWait = m_pending.size() == 1 &&
+                              m_pending.constBegin().value()->method == "control.acquire";
+    if (m_writeQueue.isEmpty() || (m_writeInFlight &&
+        !(approvalWait && m_writeQueue.head().method == "session.heartbeat"))) {
         return;
     }
     if (!m_socket->connected()) {
@@ -33,7 +38,7 @@ void ClientWorker::pumpWriteQueue() {
     connect(pending->timer, &QTimer::timeout, this, [this, requestId = item.requestId]() {
         auto *entry = m_pending.value(requestId, nullptr);
         if (entry == nullptr) {
-            m_writeInFlight = false;
+            m_writeInFlight = !m_pending.isEmpty();
             pumpWriteQueue();
             return;
         }
@@ -239,7 +244,7 @@ void ClientWorker::completePending(const QString &requestId, const ApiCallResult
     m_requestStartedMs.remove(requestId);
     emit responseReady(result);
 
-    m_writeInFlight = false;
+    m_writeInFlight = !m_pending.isEmpty();
     // A synchronous encoding failure must not recurse through the whole queue.
     if (!m_writeQueue.isEmpty())
         QTimer::singleShot(0, this, &ClientWorker::pumpWriteQueue);

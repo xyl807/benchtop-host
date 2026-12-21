@@ -18,6 +18,9 @@ InstrumentServer::InstrumentServer(QObject *parent) : QObject(parent) {
     connect(&watchdog, &QTimer::timeout, this, [this] {
         expireOwner();
         for (auto socket : peers.keys()) {
+            if (peers.contains(socket) && !peers[socket].approvalId.isEmpty() &&
+                peers[socket].approvalDeadline.hasExpired())
+                finishApproval(socket, false, "CONTROL_TIMEOUT");
             if (!peers.contains(socket) || !peers.value(socket).expiry.hasExpired())
                 continue;
             if (socket == serial)
@@ -74,6 +77,8 @@ void InstrumentServer::openSerial() {
 }
 void InstrumentServer::resetSerialSession() {
     expireOwner();
+    if (peers.contains(serial))
+        cancelApproval(peers[serial]);
     const QString previous = peers.value(serial).session;
     Peer peer;
     peer.serial = true;
@@ -93,6 +98,7 @@ void InstrumentServer::close() {
     control.close();
     data.close();
     for (auto socket : peers.keys()) {
+        cancelApproval(peers[socket]);
         socket->closed = {};
         socket->received = {};
         socket->close();
@@ -157,7 +163,8 @@ void InstrumentServer::acceptPeers(QTcpServer &listener, bool dataPlane) {
     }
 }
 void InstrumentServer::removePeer(Transport *socket) {
-    const Peer peer = peers.take(socket);
+    Peer peer = peers.take(socket);
+    cancelApproval(peer);
     socket->deleteLater();
     if (peer.data || peer.session.isEmpty())
         return;
@@ -231,6 +238,14 @@ void InstrumentServer::receive(Transport *socket, const QJsonObject &msg, bool p
     }
     if (!peers.contains(socket))
         return;
+    if (method == "control.acquire" && reply.error.value("code") == "CONTROL_CONFIRMATION_REQUIRED") {
+        auto &peer = peers[socket];
+        peer.approvalId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        peer.requestId = id;
+        peer.approvalDeadline = QDeadlineTimer(20000, Qt::PreciseTimer);
+        Q_EMIT controlRequested(peer.approvalId, peer.address);
+        return; // Heartbeats, disconnects and other peers continue to be serviced.
+    }
     const bool ok = reply.error.isEmpty();
     const bool logout = ok && !plane && method == "session.logout";
     if (logout && uart)
@@ -279,7 +294,46 @@ Reply InstrumentServer::stream(Peer &peer, const QString &method, const QJsonObj
     const auto page = store.Pull(request, peer.serial ? config.serial.maxFrameBytes - 256 : 0);
     return {page.result, page.error};
 }
-Reply InstrumentServer::dispatch(Peer &peer, const QString &method, const QJsonObject &params) {
+void InstrumentServer::cancelApproval(Peer &peer) {
+    if (peer.approvalId.isEmpty())
+        return;
+    const auto id = std::exchange(peer.approvalId, QString{});
+    peer.requestId.clear();
+    Q_EMIT controlRequestClosed(id);
+}
+
+void InstrumentServer::resolveControlRequest(const QString &approvalId, bool allow) {
+    if (approvalId.isEmpty())
+        return;
+    for (auto socket : peers.keys()) {
+        if (peers[socket].approvalId == approvalId) {
+            finishApproval(socket, allow, "CONTROL_REJECTED");
+            return;
+        }
+    }
+}
+
+void InstrumentServer::finishApproval(Transport *socket, bool allow, const QString &denial) {
+    auto &peer = peers[socket];
+    const auto id = peer.requestId;
+    const auto session = peer.session;
+    const auto remaining = peer.approvalDeadline.remainingTime();
+    const bool expired = peer.approvalDeadline.hasExpired();
+    cancelApproval(peer);
+    if (!peers.contains(socket) || peers[socket].session != session)
+        return;
+    // Recheck the lease, hardware state and the requesting session at decision time.
+    const auto reply = allow && !expired
+        ? dispatch(peers[socket], "control.acquire", {}, true)
+        : Reply::failure(expired ? QStringLiteral("CONTROL_TIMEOUT") : denial, "control not approved");
+    const bool ok = reply.error.isEmpty();
+    QJsonObject response{{"version", kApiVersion}, {"id", id}, {"ok", ok},
+                         {ok ? "result" : "error", ok ? reply.result : reply.error}};
+    if (peers.contains(socket) && send(socket, response))
+        Q_EMIT responseSent("control.acquire", response, 20000 - remaining);
+}
+
+Reply InstrumentServer::dispatch(Peer &peer, const QString &method, const QJsonObject &params, bool approved) {
     expireOwner();
     if (peer.data)
         return stream(peer, method, params);
@@ -299,6 +353,8 @@ Reply InstrumentServer::dispatch(Peer &peer, const QString &method, const QJsonO
         state.insert("controlGranted", owner == peer.session);
         return {state, {}};
     }
+    if (method == "session.logout")
+        cancelApproval(peer);
     if (method == "session.logout" && owner == peer.session)
         transition({}, false, "logout");
     if (method == "session.heartbeat" || method == "session.logout") {
@@ -347,6 +403,12 @@ Reply InstrumentServer::dispatch(Peer &peer, const QString &method, const QJsonO
             return Reply::failure("LEASE_DENIED", "another client holds control");
         if (!granted && !available)
             return Reply::failure("INSTRUMENT_BUSY", "instrument not ready for remote control");
+        if (!granted && approvalRequired && !approved) {
+            for (const auto &candidate : std::as_const(peers))
+                if (!candidate.approvalId.isEmpty())
+                    return Reply::failure("CONTROL_PENDING", "another request is pending");
+            return Reply::failure("CONTROL_CONFIRMATION_REQUIRED", "local confirmation required");
+        }
         if (!granted) {
             lease = QDeadlineTimer(config.heartbeatTimeoutMs);
             transition(peer.session, false, "acquired");
@@ -425,6 +487,11 @@ void InstrumentServer::setControlAvailable(bool value) {
     if (available == value)
         return;
     available = value;
+    if (!value && approvalRequired) {
+        for (auto socket : peers.keys())
+            if (peers.contains(socket) && !peers[socket].approvalId.isEmpty())
+                finishApproval(socket, false, "CONTROL_CANCELLED");
+    }
     if (owner.isEmpty() && !localControl)
         transition({}, false, available ? "available" : "unavailable");
 }

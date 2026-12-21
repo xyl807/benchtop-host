@@ -1,6 +1,6 @@
-# benchtop-host 2.0.0 使用说明
+# benchtop-host 2.0.1 使用说明
 
-首次联调从源码构建 [仪器端](../examples/nexus/server.cpp) 和 [上位机](../examples/nexus/client.cpp)。两端使用内存中的模拟数据，不需要测量板。`examples/nexus` 目录也支持独立链接已安装的 SDK。已下载 2.0.0 二进制包时，在解压根目录运行下方命令，再按第 1、2 节设置令牌和通信参数。下载链接见第 5 节。
+首次联调从源码构建 [仪器端](../examples/nexus/server.cpp) 和 [上位机](../examples/nexus/client.cpp)。两端使用内存中的模拟数据，不需要测量板。`examples/nexus` 目录也支持独立链接已安装的 SDK。已下载 2.0.1 二进制包时，在解压根目录运行下方命令，再按第 1、2 节设置令牌和通信参数。下载链接见第 5 节。
 
 ```bash
 cmake -S examples/nexus -B build-app -DBENCHTOP_SDK="$PWD"
@@ -89,10 +89,10 @@ cmake --build build-app --parallel 4
 生成 `build-app/server` 和 `build-app/client`，参数与第 1 节相同。仅需一端时设置 `-DBUILD_CLIENT=OFF` 或 `-DBUILD_SERVER=OFF`。SDK 前缀下应直接包含 `include/`、`lib/cmake/`。静态构建使用 `-DBENCHTOP_BUILD_SHARED=OFF` 并完整安装协议库。已有 CMake 工程将安装前缀加入 `CMAKE_PREFIX_PATH`，按需选择对应目标。
 
 ```cmake
-find_package(InstrumentClient 2.0.0 EXACT CONFIG REQUIRED)
+find_package(InstrumentClient 2.0.1 EXACT CONFIG REQUIRED)
 target_link_libraries(host PRIVATE InstrumentClient::InstrumentClient)
 
-find_package(InstrumentServer 2.0.0 EXACT CONFIG REQUIRED)
+find_package(InstrumentServer 2.0.1 EXACT CONFIG REQUIRED)
 target_link_libraries(device PRIVATE InstrumentServer::InstrumentServer)
 ```
 
@@ -144,7 +144,7 @@ cmake --build build-win --parallel 4
 
 | 现象 | 检查项 |
 | --- | --- |
-| 找不到 SDK 或版本不兼容 | 确认前缀、目标架构和 `lib/cmake` 目录，独立示例要求 2.0.0 |
+| 找不到 SDK 或版本不兼容 | 确认前缀、目标架构和 `lib/cmake` 目录，独立示例要求 2.0.1 |
 | 找不到 Qt SerialPort | 安装同版本开发包，或重建纯 TCP SDK |
 | `Qt_5.15 not found` | 用 `ldd` 核对 Qt Core、Network、SerialPort 的路径 |
 | 登录成功却收不到点 | 检查 TCP 数据端口、流名、任务 ID、终态的 `dataIncomplete` 和点序号 |
@@ -154,18 +154,19 @@ cmake --build build-win --parallel 4
 
 ## 5. Nexus 与旧版下载
 
-[fetch.py](../examples/nexus/fetch.py) 使用 Python 3.8+ 标准库，默认精确查找 2.0.0。找不到包时报告 `SDK not found`，不会自动降级。脚本通过分页查询获取资产，核对 SHA256 后将压缩包写到当前目录。
+[fetch.py](../examples/nexus/fetch.py) 使用 Python 3.8+ 标准库，默认精确查找 2.0.1。找不到包时报告 `SDK not found`，不会自动降级。脚本通过分页查询获取资产，核对 SHA256 后将压缩包写到当前目录。
 
-### 2.0.0 已发布包
+### 2.0.1 已发布包
 
 | 目标环境 | 下载 | 脚本参数 |
 | --- | --- | --- |
-| Linux x86_64，Qt 5.12 | [tar.gz](http://192.168.3.13:8081/repository/raw-build-deps/benchtop-host/2.0.0/x86linux/qt5.12/benchtop-host-2.0.0-x86linux-x86_64-qt5.12.tar.gz) | `x86linux 5.12` |
-| Linux x86_64，Qt 5.15 | [tar.gz](http://192.168.3.13:8081/repository/raw-build-deps/benchtop-host/2.0.0/x86linux/qt5.15/benchtop-host-2.0.0-x86linux-x86_64-qt5.15.tar.gz) | `x86linux 5.15` |
-| Linux ARM64，Qt 5.12 | [tar.gz](http://192.168.3.13:8081/repository/raw-build-deps/benchtop-host/2.0.0/armlinux/qt5.12/benchtop-host-2.0.0-armlinux-aarch64-qt5.12.tar.gz) | `armlinux 5.12` |
-| Windows x64，Qt 6.5.3，MinGW 13 | [zip](http://192.168.3.13:8081/repository/raw-build-deps/benchtop-host/2.0.0/windows/qt6.5.3/benchtop-host-2.0.0-windows-x64-mingw13-qt6.5.3.zip) | `windows 6.5.3` |
+| Linux x86_64，Qt 5.12 | [tar.gz](http://192.168.3.13:8081/repository/raw-build-deps/benchtop-host/2.0.1/x86linux/qt5.12/benchtop-host-2.0.1-x86linux-x86_64-qt5.12.tar.gz) | `x86linux 5.12` |
+| Linux x86_64，Qt 5.15 | [tar.gz](http://192.168.3.13:8081/repository/raw-build-deps/benchtop-host/2.0.1/x86linux/qt5.15/benchtop-host-2.0.1-x86linux-x86_64-qt5.15.tar.gz) | `x86linux 5.15` |
+| Linux x86_64，Qt 6.5.3 | [tar.gz](http://192.168.3.13:8081/repository/raw-build-deps/benchtop-host/2.0.1/x86linux/qt6.5.3/benchtop-host-2.0.1-x86linux-x86_64-qt6.5.3.tar.gz) | `x86linux 6.5.3` |
+| Linux ARM64，Qt 5.12 | [tar.gz](http://192.168.3.13:8081/repository/raw-build-deps/benchtop-host/2.0.1/armlinux/qt5.12/benchtop-host-2.0.1-armlinux-aarch64-qt5.12.tar.gz) | `armlinux 5.12` |
+| Windows x64，Qt 6.5.3，MinGW 13 | [zip](http://192.168.3.13:8081/repository/raw-build-deps/benchtop-host/2.0.1/windows/qt6.5.3/benchtop-host-2.0.1-windows-x64-mingw13-qt6.5.3.zip) | `windows 6.5.3` |
 
-[2.0.0 SHA256SUMS](http://192.168.3.13:8081/repository/raw-build-deps/benchtop-host/2.0.0/SHA256SUMS) 可用于手工校验。各包为 Release 动态库，运行时需要对应版本的 Qt Core、Network 和 SerialPort。
+[2.0.1 SHA256SUMS](http://192.168.3.13:8081/repository/raw-build-deps/benchtop-host/2.0.1/SHA256SUMS) 可用于手工校验。各包为 Release 动态库，运行时需要对应版本的 Qt Core、Network 和 SerialPort。
 
 ```bash
 python3 examples/nexus/fetch.py x86linux 5.12
@@ -177,7 +178,7 @@ python3 examples/nexus/fetch.py x86linux 5.12
 python3 examples/nexus/fetch.py x86linux 5.12 --version 1.2.0
 ```
 
-以下表格的脚本参数均需追加 `--version 1.2.0`。这些包只支持 TCP，无法用于本页的 2.0.0 示例。
+以下表格的脚本参数均需追加 `--version 1.2.0`。这些包只支持 TCP，无法用于本页的 2.0.1 示例。
 
 进入内网 [raw-build-deps / benchtop-host](http://192.168.3.13:8081/#browse/browse:raw-build-deps:benchtop-host)，依次展开版本、平台、Qt 目录。网页地址中的 `#browse` 供浏览器导航。脚本下载使用 `/repository/raw-build-deps/benchtop-host/` 下的文件地址。
 

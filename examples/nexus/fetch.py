@@ -31,14 +31,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PACKAGES)
     parser.add_argument("qt", help="Qt directory suffix, e.g. 5.12 or 6.5.3")
-    parser.add_argument("--version", default="2.0.0", help="Exact SDK version (default: 2.0.0)")
+    parser.add_argument("--version", default="2.0.1", help="Exact SDK version (default: 2.0.1)")
     args = parser.parse_args()
     if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", args.qt):
         parser.error("Expected a numeric Qt version")
     arch, ext = PACKAGES[args.platform]
     label = f"{args.platform}-{arch}-qt{args.qt}.{ext}"
     if not re.fullmatch(r"\d+\.\d+\.\d+", args.version):
-        parser.error("Expected a release version such as 2.0.0")
+        parser.error("Expected a release version such as 2.0.1")
     expected = (f"benchtop-host/{args.version}/{args.platform}/qt{args.qt}/"
                 f"benchtop-host-{args.version}-{label}")
     item = next((item for item in assets() if item["path"].lstrip("/") == expected), None)

@@ -1,4 +1,6 @@
-# Benchtop Host 2.0.0
+# Benchtop Host 2.0.1
+
+2.0.1 新增逐会话主控审批。服务端在 listen() 前调用 requireControlApproval()，监听 controlRequested 后通过 resolveControlRequest() 答复，收到 controlRequestClosed 时关闭提示。客户端等待审批期间继续发送心跳。请同步更新头文件和动态库并重新编译。
 
 [构建、运行示例与排查](docs/usage.md) · [可运行的 CMake 示例](examples/nexus/CMakeLists.txt)
 
@@ -14,7 +16,7 @@
 
 ## 2.0 通信方式
 
-本节针对 2.0.0 源码。Nexus 的 1.2.0 包仅支持 TCP。新配置改变了 C++ 对象布局，升级时请同步更换头文件和库，重新编译使用方。TCP 报文和默认端口保持不变。
+本节针对 2.0.1 源码。Nexus 的 1.2.0 包仅支持 TCP。新配置改变了 C++ 对象布局，升级时请同步更换头文件和库，重新编译使用方。TCP 报文和默认端口保持不变。
 
 默认构建需要 Qt SerialPort，部署时随应用提供匹配的 Qt5SerialPort 或 Qt6SerialPort 运行库。Linux 并存多套 Qt 时，用 `ldd` 核对 Core、Network、SerialPort 均来自对应 Qt 安装目录，必要时为进程指定 `LD_LIBRARY_PATH`。纯 TCP 环境可以传入 `-DBENCHTOP_ENABLE_SERIAL=OFF`，此时选择串口会失败，不会回退到 TCP。静态构建仍使用 `-DBENCHTOP_BUILD_SHARED=OFF`。Linux 原生测试使用 Python 3 和两对私有伪终端。
 
@@ -163,7 +165,7 @@ client.sendCommand("demo.echo", {{"message", "hello"}}, callback);
 
 ## 报文
 
-SDK 版本为 2.0.0，JSON 请求仍使用 `"version":"1.0"`。串口帧见上文，串口无需 `stream.attach`。TCP 帧使用 4 字节大端无符号长度，后接 UTF-8 JSON 对象，正文上限 1 MiB。控制口使用 version、id、method、params 请求，响应携带同一 id、ok 和 result 或 error。订阅事件走 event、seq、data。数据口使用控制会话的 sessionId 执行 stream.attach，通过 stream.pull 分页获取 items 和 nextOffset。控制连接释放后对应数据连接关闭。
+SDK 版本为 2.0.1，JSON 请求仍使用 `"version":"1.0"`。串口帧见上文，串口无需 `stream.attach`。TCP 帧使用 4 字节大端无符号长度，后接 UTF-8 JSON 对象，正文上限 1 MiB。控制口使用 version、id、method、params 请求，响应携带同一 id、ok 和 result 或 error。订阅事件走 event、seq、data。数据口使用控制会话的 sessionId 执行 stream.attach，通过 stream.pull 分页获取 items 和 nextOffset。控制连接释放后对应数据连接关闭。
 
 服务端默认拒绝空令牌。当前协议使用明文传输，部署时按设备配置独立令牌并限制网络访问。默认客户端每 5 秒心跳和续租，服务端超时 10 秒。实际硬件联调前需验证仪器操作权限、本地接管、断网和异常任务恢复。
 

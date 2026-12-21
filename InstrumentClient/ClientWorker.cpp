@@ -112,7 +112,9 @@ void ClientWorker::sendRequest(const QString &requestId, const QString &method,
     item.isWrite = isWrite;
     // Keep business requests FIFO on both transports. Serial control frames
     // take priority over data pulls at the frame boundary.
-    if (m_socket == m_dataSocket && (method == "session.heartbeat" || method == "control.lease.renew"))
+    if ((m_socket == m_dataSocket && (method == "session.heartbeat" || method == "control.lease.renew")) ||
+        (method == "session.heartbeat" && m_pending.size() == 1 &&
+         m_pending.constBegin().value()->method == "control.acquire"))
         m_writeQueue.prepend(item);
     else
         m_writeQueue.enqueue(item);
