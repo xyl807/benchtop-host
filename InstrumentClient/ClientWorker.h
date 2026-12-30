@@ -135,6 +135,10 @@ class BENCHTOP_CLIENT_API ClientWorker : public QObject {
 
     QString m_activePullTaskId;
     QString m_lastDisconnectReason;
+    // One outage can include many failed TCP attempts and partial handshakes.
+    bool m_sessionReady = false;
+    bool m_outageReported = false;
+    void reportConnectionLoss();
     QStringList m_subscribedEvents;
     QStringList m_capabilities;
     QJsonObject m_deviceInfo;

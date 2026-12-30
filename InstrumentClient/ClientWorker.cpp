@@ -36,7 +36,7 @@ void ClientWorker::initializeOnThread() {
     m_socket->opened = [this] { onSocketConnected(); };
     m_socket->closed = [this] { onSocketDisconnected(); };
     m_socket->failed = [this](const QString &why) {
-        qWarning() << "[ClientWorker]" << why;
+        qDebug() << "[ClientWorker]" << why;
         onSocketError();
     };
     m_connectTimer = new QTimer(this);

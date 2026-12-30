@@ -4,6 +4,7 @@
 #include <QElapsedTimer>
 #include <QJsonArray>
 #include <QProcess>
+#include <atomic>
 using namespace benchtop;
 
 template <class Predicate> bool waitFor(Predicate predicate) {
@@ -106,9 +107,31 @@ int main(int argc, char **argv) {
     CHECK(call(second, "mock.local") == "ok");
     CHECK(waitFor([&] { return client.phase() == ConnectionPhase::ReadOnly; }));
     CHECK(call(client, "control.acquire") == "LOCAL_CONTROL_HELD");
+    static std::atomic<int> manual{0}, retrying{0}, exhausted{0}, technicalWarnings{0};
+    const auto previous = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &, const QString &text) {
+        if (type == QtInfoMsg && text == "[ClientWorker] disconnected by user")
+            ++manual;
+        if (type != QtWarningMsg) return;
+        if (text == "[ClientWorker] connection lost, retrying") ++retrying;
+        if (text == "[ClientWorker] reconnect failed") ++exhausted;
+        if (text.contains("socket disconnected") || text.contains("remote host closed")
+            || text.contains("heartbeatMisses=") || text.contains("Connection refused")) ++technicalWarnings;
+    });
     client.stop();
     second.stop();
+    cfg.autoReconnect = true;
+    cfg.reconnectInitialMs = 40;
+    cfg.reconnectMaxAttempts = 3;
+    InstrumentClient reconnect;
+    reconnect.configure(cfg);
+    reconnect.start();
+    const bool online = waitFor([&] { return reconnect.phase() == ConnectionPhase::ReadOnly; });
     child.terminate();
     child.waitForFinished();
+    const bool offline = waitFor([&] { return exhausted.load() != 0; });
+    reconnect.stop();
+    qInstallMessageHandler(previous);
+    CHECK(online && offline);
+    CHECK(manual == 2 && retrying == 1 && exhausted == 1 && technicalWarnings == 0);
     return 0;
 }

@@ -31,7 +31,7 @@ void ClientWorker::tryConnectDataPlane() {
     if (!m_dataSocket->idle()) {
         return;
     }
-    qInfo() << "[ClientWorker] connecting data plane to" << m_config.host << "port" << m_dataPort;
+    qDebug() << "[ClientWorker] connecting data plane to" << m_config.host << "port" << m_dataPort;
     m_dataSocket->open(m_config.host, m_dataPort);
 }
 
@@ -54,7 +54,7 @@ void ClientWorker::onDataConnected() {
 }
 
 void ClientWorker::onDataDisconnected() {
-    qWarning() << "[ClientWorker] data plane disconnected";
+    qDebug() << "[ClientWorker] data plane disconnected";
     m_dataDeadline->stop();
     m_dataRequestInFlight = false;
     m_pendingDataRequestId.clear();
@@ -103,7 +103,7 @@ void ClientWorker::handleDataResponse(const QJsonObject &payload) {
     if (method == QStringLiteral("stream.attach")) {
         if (ok) {
             m_dataAttached = true;
-            qInfo() << "[ClientWorker] data plane attached";
+            qDebug() << "[ClientWorker] data plane attached";
             startDataPullTimer();
         } else {
             m_dataSocket->close();

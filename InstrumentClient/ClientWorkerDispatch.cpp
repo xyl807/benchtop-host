@@ -55,14 +55,14 @@ void ClientWorker::pumpWriteQueue() {
         if (entry->method == QStringLiteral("session.heartbeat")) {
             ++m_heartbeatMisses;
             TrafficLogger::instance().logTimeout(requestId, entry->method, entry->timeoutMs);
-            qWarning() << "[ClientWorker] session.heartbeat timeout"
+            qDebug() << "[ClientWorker] session.heartbeat timeout"
                        << "requestId=" << requestId << "timeoutMs=" << entry->timeoutMs
                        << "heartbeatMisses=" << m_heartbeatMisses << "/" << m_config.heartbeatMissLimit
                        << "writeQueueDepth=" << m_writeQueue.size()
                        << "pendingRequests=" << m_pending.size();
             if (m_heartbeatMisses >= m_config.heartbeatMissLimit) {
                 m_lastDisconnectReason = QStringLiteral("heartbeat_miss_limit");
-                qWarning() << "[ClientWorker] disconnecting: heartbeat_miss_limit"
+                qDebug() << "[ClientWorker] disconnecting: heartbeat_miss_limit"
                            << "misses=" << m_heartbeatMisses;
                 completePending(requestId, result);
                 m_socket->close();
@@ -126,12 +126,12 @@ void ClientWorker::handleResponse(const QJsonObject &payload) {
     if (canonicalMethod == QStringLiteral("session.login") && ok) {
         m_sessionId = result.result.value(QStringLiteral("sessionId")).toString();
         m_controlGranted = result.result.value(QStringLiteral("controlGranted")).toBool(false);
-        qInfo() << "[ClientWorker] session.login ok, controlGranted=" << m_controlGranted;
+        qDebug() << "[ClientWorker] session.login ok, controlGranted=" << m_controlGranted;
         continueSessionBootstrap();
     } else if (canonicalMethod == QStringLiteral("system.getInfo") && ok) {
         m_deviceInfo = result.result;
         resolveDataPlaneFromDeviceInfo();
-        qInfo() << "[ClientWorker] system.getInfo ok, deviceModel="
+        qDebug() << "[ClientWorker] system.getInfo ok, deviceModel="
                 << m_deviceInfo.value(QStringLiteral("deviceModel")).toString()
                 << "serialNumber=" << m_deviceInfo.value(QStringLiteral("serialNumber")).toString()
                 << "apiVersion=" << m_deviceInfo.value(QStringLiteral("apiVersion")).toString();
@@ -146,7 +146,7 @@ void ClientWorker::handleResponse(const QJsonObject &payload) {
         for (const QJsonValue &item : capsArray) {
             m_capabilities.append(item.toString());
         }
-        qInfo() << "[ClientWorker] system.getCapabilities ok, count=" << m_capabilities.size();
+        qDebug() << "[ClientWorker] system.getCapabilities ok, count=" << m_capabilities.size();
         resolveDataPlaneFromDeviceInfo();
         if (m_phase == ConnectionPhase::Authenticating)
             finishSessionBootstrap();
@@ -161,7 +161,7 @@ void ClientWorker::handleResponse(const QJsonObject &payload) {
                    << "code=" << result.error.value(QStringLiteral("code")).toString();
         finishSessionBootstrap();
     } else if (canonicalMethod == QStringLiteral("device.setWorkMode") && ok) {
-        qInfo() << "[ClientWorker] device.setWorkMode ok, mode="
+        qDebug() << "[ClientWorker] device.setWorkMode ok, mode="
                 << result.result.value(QStringLiteral("mode")).toString();
         setPhase(m_controlGranted ? ConnectionPhase::Ready : ConnectionPhase::ReadOnly);
         if (!m_subscribedEvents.isEmpty()) {
@@ -212,14 +212,14 @@ void ClientWorker::handleResponse(const QJsonObject &payload) {
         return;
     } else if (canonicalMethod == QStringLiteral("session.heartbeat") && !ok) {
         ++m_heartbeatMisses;
-        qWarning() << "[ClientWorker] session.heartbeat failed"
+        qDebug() << "[ClientWorker] session.heartbeat failed"
                    << "code=" << result.error.value(QStringLiteral("code")).toString()
                    << "message=" << result.error.value(QStringLiteral("message")).toString()
                    << "heartbeatMisses=" << m_heartbeatMisses << "/" << m_config.heartbeatMissLimit
                    << "latencyMs=" << latencyMs;
         if (m_heartbeatMisses >= m_config.heartbeatMissLimit) {
             m_lastDisconnectReason = QStringLiteral("heartbeat_miss_limit");
-            qWarning() << "[ClientWorker] disconnecting: heartbeat_miss_limit"
+            qDebug() << "[ClientWorker] disconnecting: heartbeat_miss_limit"
                        << "misses=" << m_heartbeatMisses;
             completePending(requestId, result);
             m_socket->close();

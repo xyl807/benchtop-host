@@ -20,9 +20,10 @@ void ClientWorker::startConnectAttempt() {
     if (!m_socket || !m_socket->idle()) {
         return;
     }
+    m_lastDisconnectReason.clear();
     setPhase(ConnectionPhase::Connecting);
     const int connectTimeoutMs = ClientConfig::clampConnectTimeoutMs(m_config.connectTimeoutMs);
-    qInfo() << "[ClientWorker] connecting"
+    qDebug() << "[ClientWorker] connecting"
             << (m_socket == m_dataSocket ? m_config.serial.portName : m_config.host);
     if (m_connectTimer != nullptr) {
         m_connectTimer->start(connectTimeoutMs);
@@ -49,8 +50,12 @@ void ClientWorker::finishDisconnectFromHost() {
 }
 
 void ClientWorker::disconnectFromHost() {
+    if (m_sessionReady)
+        qInfo() << "[ClientWorker] disconnected by user";
+    m_sessionReady = false;
+    m_outageReported = false;
     m_lastDisconnectReason = QStringLiteral("manual");
-    qInfo() << "[ClientWorker] disconnect requested, reason=manual";
+    qDebug() << "[ClientWorker] disconnect requested, reason=manual";
     m_autoReconnect = false;
     if (m_connectTimer != nullptr) {
         m_connectTimer->stop();
@@ -73,7 +78,7 @@ void ClientWorker::onSocketConnected() {
     }
     m_heartbeatMisses = 0;
     m_lastDisconnectReason.clear();
-    qInfo() << "[ClientWorker] connected" << m_socket->address();
+    qDebug() << "[ClientWorker] connected" << m_socket->address();
     emit connectedChanged(true);
     setPhase(ConnectionPhase::Authenticating);
     startSessionBootstrap();
@@ -93,6 +98,10 @@ void ClientWorker::continueSessionBootstrap() {
 }
 
 void ClientWorker::finishSessionBootstrap() {
+    if (m_outageReported)
+        qInfo() << "[ClientWorker] connection restored";
+    m_sessionReady = true;
+    m_outageReported = false;
     m_reconnectAttempts = 0;
     m_reconnectDelayMs = 0;
     setPhase(m_controlGranted ? ConnectionPhase::Ready : ConnectionPhase::ReadOnly);
@@ -110,10 +119,23 @@ bool ClientWorker::hasCapability(const QString &capability) const {
     return m_capabilities.contains(capability);
 }
 
+void ClientWorker::reportConnectionLoss() {
+    if (m_outageReported || m_lastDisconnectReason == QStringLiteral("manual"))
+        return;
+    m_outageReported = true;
+    if (m_autoReconnect)
+        qWarning() << "[ClientWorker] connection lost, retrying";
+    else
+        qWarning() << "[ClientWorker] connection failed";
+}
+
 void ClientWorker::onSocketDisconnected() {
+    if (m_sessionReady || m_phase == ConnectionPhase::Connecting || m_phase == ConnectionPhase::Authenticating)
+        reportConnectionLoss();
+    m_sessionReady = false;
     const QString reason =
         m_lastDisconnectReason.isEmpty() ? QStringLiteral("remote_or_network") : m_lastDisconnectReason;
-    qWarning() << "[ClientWorker] socket disconnected, reason=" << reason
+    qDebug() << "[ClientWorker] socket disconnected, reason=" << reason
                << "heartbeatMisses=" << m_heartbeatMisses
                << "heartbeatMissLimit=" << m_config.heartbeatMissLimit
                << "pendingRequests=" << m_pending.size() << "writeQueueDepth=" << m_writeQueue.size()
@@ -174,6 +196,7 @@ void ClientWorker::onSocketError() {
         m_connectTimer->stop();
     }
     if (m_phase == ConnectionPhase::Connecting) {
+        reportConnectionLoss();
         if (m_autoReconnect) {
             setPhase(ConnectionPhase::Reconnecting);
             scheduleReconnect();
@@ -189,10 +212,11 @@ void ClientWorker::onConnectTimeout() {
     }
     const int connectTimeoutMs = ClientConfig::clampConnectTimeoutMs(m_config.connectTimeoutMs);
     m_lastDisconnectReason = QStringLiteral("connect_timeout");
-    qWarning() << "[ClientWorker] connect timeout after" << connectTimeoutMs
+    qDebug() << "[ClientWorker] connect timeout after" << connectTimeoutMs
                << "ms, host=" << m_config.host << "port=" << m_config.port;
     m_socket->close();
     if (m_phase == ConnectionPhase::Connecting) {
+        reportConnectionLoss();
         if (m_autoReconnect) {
             setPhase(ConnectionPhase::Reconnecting);
             scheduleReconnect();
@@ -204,10 +228,11 @@ void ClientWorker::onConnectTimeout() {
 
 void ClientWorker::scheduleReconnect() {
     if (m_config.reconnectMaxAttempts > 0 && m_reconnectAttempts >= m_config.reconnectMaxAttempts) {
-        qWarning() << "[ClientWorker] reconnect attempts exhausted"
+        qDebug() << "[ClientWorker] reconnect attempts exhausted"
                    << "attempts=" << m_reconnectAttempts
                    << "maxAttempts=" << m_config.reconnectMaxAttempts;
         setPhase(ConnectionPhase::Disconnected);
+        qWarning() << "[ClientWorker] reconnect failed";
         emit reconnectExhausted(m_reconnectAttempts);
         return;
     }
@@ -222,7 +247,7 @@ void ClientWorker::scheduleReconnect() {
         delayMs = qBound(initialDelayMs, m_reconnectDelayMs, maxDelayMs);
         m_reconnectDelayMs = delayMs + qMin(delayMs, maxDelayMs - delayMs);
     }
-    qInfo() << "[ClientWorker] scheduling reconnect attempt" << m_reconnectAttempts << "/"
+    qDebug() << "[ClientWorker] scheduling reconnect attempt" << m_reconnectAttempts << "/"
             << m_config.reconnectMaxAttempts << "mode=" << m_config.reconnectMode
             << "delayMs=" << delayMs;
     m_reconnectTimer->start(delayMs);
